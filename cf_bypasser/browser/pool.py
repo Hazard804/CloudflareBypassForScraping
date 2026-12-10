@@ -296,16 +296,25 @@ class BrowserPool:
             self._idle.put_nowait(slot)
         logging.info(f"Browser pool started with {self._size} browsers")
 
-    @asynccontextmanager
-    async def lease(self) -> AsyncIterator[BrowserSlot]:
+    async def acquire(self) -> BrowserSlot:
+        """Lease one slot and keep it until `release`. Used by long-lived pinned sessions."""
         if self._idle is None:
             raise RuntimeError("browser pool not started")
         slot = await self._idle.get()
         slot.state = "busy"
+        return slot
+
+    def release(self, slot: BrowserSlot) -> None:
+        """Hand a slot back; a poisoned/dead/over-used slot is restarted instead of reused."""
+        self._release(slot)
+
+    @asynccontextmanager
+    async def lease(self) -> AsyncIterator[BrowserSlot]:
+        slot = await self.acquire()
         try:
             yield slot
         finally:
-            self._release(slot)
+            self.release(slot)
 
     def _needs_restart(self, slot: BrowserSlot) -> bool:
         return (slot.poisoned or slot.jobs >= self._max_jobs or not slot.is_alive()

@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 from fastapi import FastAPI, HTTPException, Request, Response, Query, Depends
 
 from cf_bypasser.core.bypasser import CFBypasser
-from cf_bypasser.core.mirror import RequestMirror
+from cf_bypasser.core.mirror import BrowserMirrorError, RequestMirror
 from cf_bypasser.server.errors import BypassError
 from cf_bypasser.server.models import (
     BrowserPoolResponse, CookieResponse, CacheStatsResponse, CacheClearResponse, CacheRefreshResponse,
@@ -515,6 +515,10 @@ def setup_routes(app: FastAPI):
 
         except HTTPException:
             raise
+        except BrowserMirrorError as e:
+            # the caller asked for a real browser; report why that browser run failed
+            logger.warning(f"Browser-mode mirror failed for {hostname or 'unknown host'}: {e.reason}")
+            raise HTTPException(status_code=502, detail=f"Browser mirror failed: {e.reason}")
         except Exception as e:
             logger.error(f"Error mirroring request: {e}")
             raise HTTPException(status_code=500, detail="Internal server error")

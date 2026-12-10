@@ -9,6 +9,7 @@ from curl_cffi import requests as curl_requests
 from cf_bypasser.browser.context import BrowserContextSession
 from cf_bypasser.browser.pool import BrowserPool
 from cf_bypasser.browser.relay import RelayRegistry, needs_relay
+from cf_bypasser.browser.session import PinnedBrowserSession
 from cf_bypasser.cache.cookie_cache import CookieCache
 from cf_bypasser.core import challenge, turnstile
 from cf_bypasser.utils.constants import (
@@ -324,6 +325,146 @@ class CFBypasser:
         key = cache_key(urlparse(url).netloc, proxy)
         self.log_message(f"Fetching bytes for {url}...")
         return await self._run_in_browser(url, proxy, key, restore_cookies=not bypass_cache, mode="fetch")
+
+    def _job_browser_http(
+        self,
+        browser: Any,
+        method: str,
+        url: str,
+        origin_url: str,
+        headers: Dict[str, str],
+        body: Optional[bytes],
+        cookies: Dict[str, str],
+        proxy_server: Optional[str],
+        max_bytes: int,
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Worker thread job: solve the challenge on the origin, then replay the request in-page.
+
+        Returns (data, state); data is None unless the page came back usable.
+        """
+        with BrowserContextSession(browser, proxy_server) as session:
+            # the caller's session cookies must be in the context *before* the first navigation,
+            # otherwise the site rotates in a fresh anonymous session and the replay is logged out
+            if cookies:
+                session.set_cookies(cookies, origin_url)
+            result = challenge.solve(session.tab, origin_url, self.log_message)
+            if not result.success:
+                return None, result.state or challenge.STATE_ERROR
+            data = challenge.request_in_page(session.tab, method, url, headers, body, max_bytes)
+            data["cookies"] = session.get_cookies()
+            data["user_agent"] = session.user_agent()
+            return data, result.state or challenge.STATE_NONE
+
+    async def browser_request(
+        self,
+        *,
+        method: str,
+        url: str,
+        origin_url: str,
+        headers: Dict[str, str],
+        body: Optional[bytes] = None,
+        cookies: Optional[Dict[str, str]] = None,
+        proxy: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
+        """Replay one request inside a leased browser that has just cleared the challenge.
+
+        The response comes back with the context's cookie jar, because a browser-mode response
+        never exposes Set-Cookie to the caller: the caller has to be handed the jar instead.
+        Cookie *cache* is deliberately untouched — the jar here belongs to one caller's session,
+        not to a host-wide clearance.
+        """
+        relayed = False
+        try:
+            proxy_server, relayed = await self._resolve_proxy(proxy)
+            async with self.pool.lease() as slot:
+                try:
+                    data, state = await asyncio.wait_for(
+                        self.pool.run(
+                            self._job_browser_http,
+                            slot.browser,
+                            method,
+                            url,
+                            origin_url,
+                            headers,
+                            body,
+                            cookies or {},
+                            proxy_server,
+                            FETCH_MAX_BYTES,
+                        ),
+                        timeout=JOB_TIMEOUT_SECONDS,
+                    )
+                except BaseException:
+                    # the worker thread may still be driving this browser; never hand it out again
+                    slot.poisoned = True
+                    raise
+            if not data:
+                return None, self._failure_reason(state)
+            return data, ""
+        except asyncio.TimeoutError:
+            self.log_message(f"Browser request to {url} exceeded {JOB_TIMEOUT_SECONDS}s; restarting that browser")
+            return None, "job_timeout"
+        except Exception as e:
+            self.log_message(f"Error replaying request to {url} in browser: {e}")
+            return None, "browser_error"
+        finally:
+            if relayed:
+                await self.relays.release(proxy)
+
+    async def open_browser_session(
+        self,
+        *,
+        proxy: Optional[str],
+        origin_url: str,
+        cookies: Optional[Dict[str, str]] = None,
+    ) -> Tuple[Optional[PinnedBrowserSession], str]:
+        """Lease a browser slot and keep it open as one solved tab (see PinnedBrowserSession).
+
+        Returns (session, reason): on failure session is None and the slot/proxy are released.
+        The caller owns the session and must call `close_browser_session` on it.
+        """
+        proxy_server, relayed = await self._resolve_proxy(proxy)
+        try:
+            slot = await self.pool.acquire()
+        except BaseException:
+            if relayed:
+                await self.relays.release(proxy)
+            raise
+        try:
+            session, state = await asyncio.wait_for(
+                self.pool.run(PinnedBrowserSession.open, slot.browser, proxy_server, origin_url,
+                              cookies or {}, self.log_message),
+                timeout=JOB_TIMEOUT_SECONDS,
+            )
+        except BaseException:
+            # the worker thread may still be driving this browser; never hand it out again
+            slot.poisoned = True
+            self.pool.release(slot)
+            if relayed:
+                await self.relays.release(proxy)
+            raise
+        if session is None:
+            self.pool.release(slot)
+            if relayed:
+                await self.relays.release(proxy)
+            return None, self._failure_reason(state)
+        session.slot = slot
+        session.proxy = proxy
+        session.relayed = relayed
+        return session, ""
+
+    async def close_browser_session(self, session: PinnedBrowserSession) -> None:
+        """Dispose the pinned context, then hand its slot back (any cleanup failure recycles it)."""
+        if session is None:
+            return
+        try:
+            await self.pool.run(session.close)
+        except Exception as e:
+            self.log_message(f"Closing pinned browser session failed: {e}")
+            session.slot.poisoned = True
+        finally:
+            self.pool.release(session.slot)
+            if session.relayed:
+                await self.relays.release(session.proxy)
 
     async def get_turnstile_token(
         self,

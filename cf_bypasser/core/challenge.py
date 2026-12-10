@@ -314,6 +314,72 @@ def fetch_in_page(tab: Any, url: str, max_bytes: int) -> Dict[str, Any]:
     }
 
 
+# Same idea as _FETCH_JS, but method/headers/body come from the caller. The browser owns the
+# forbidden parts of a request (Cookie, User-Agent, Sec-Fetch-*, Origin, Referer), which is
+# exactly why this exists: a replayed request from the page passes site checks that a
+# replayed request from curl_cffi cannot (fetch-metadata and TLS are the browser's own).
+# Headers travel as a JSON string so DrissionPage never has to serialize a dict argument.
+_REQUEST_JS = """
+async function(method, url, headersJson, bodyB64, maxBytes) {
+    const init = {method: method, headers: JSON.parse(headersJson), credentials: 'include', redirect: 'follow'};
+    if (bodyB64) {
+        const bin = atob(bodyB64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        init.body = bytes;
+    }
+    const r = await fetch(url, init);
+    const buf = await r.arrayBuffer();
+    if (buf.byteLength > maxBytes) return JSON.stringify({error: 'too large', size: buf.byteLength});
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    const hdrs = {};
+    r.headers.forEach((value, key) => { hdrs[key] = value; });
+    return JSON.stringify({
+        status: r.status,
+        type: r.headers.get('content-type'),
+        url: r.url,
+        redirected: r.redirected,
+        headers: hdrs,
+        body: btoa(bin),
+    });
+}
+"""
+
+
+def request_in_page(
+    tab: Any,
+    method: str,
+    url: str,
+    headers: Dict[str, str],
+    body: Optional[bytes],
+    max_bytes: int,
+) -> Dict[str, Any]:
+    """Send an arbitrary request from inside the solved page (browser cookies, TLS, fetch metadata).
+
+    Redirects are followed on purpose: `redirect: 'manual'` hands back an opaque response whose
+    status and Location are unreadable, so a browser-mode mirror reports the document it landed
+    on instead of the intermediate 3xx.
+    """
+    payload = base64.b64encode(body).decode() if body else ""
+    raw = tab.run_js(
+        _REQUEST_JS, method.upper(), url, json.dumps(headers or {}), payload, max_bytes,
+        timeout=DEFAULT_TIMEOUT_MS / 1000,
+    )
+    result = json.loads(raw) if isinstance(raw, str) else raw
+    if result.get("error"):
+        raise ValueError(f"request failed: {result['error']} ({result.get('size')} bytes)")
+    return {
+        "status_code": result["status"],
+        "content_type": result.get("type") or "application/octet-stream",
+        "url": result["url"],
+        "redirected": bool(result.get("redirected")),
+        "headers": result.get("headers") or {},
+        "body": base64.b64decode(result["body"]),
+    }
+
+
 def find_file_url(tab: Any, url: str, log: Callable[[str], None] = logging.info,
                   idle: float = 6, total: float = 25) -> Optional[str]:
     """Navigate to url and return the first non-HTML document it ends up on (a site's own JS gate

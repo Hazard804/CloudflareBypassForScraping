@@ -94,6 +94,56 @@ fingerprinting — with no browser needed on your side.
 
 Use this when you want a drop-in proxy that "just works" for any HTTP method.
 
+### Browser mode — `x-mirror-mode: browser`
+
+Some endpoints cannot be reached by replaying an HTTP request at all: the site gates them on
+`Sec-Fetch-*` metadata, on a TLS+JS fingerprint, or requires its own JavaScript to register
+client state on the session first (1080's `client_state` does this before login). For those,
+send `x-mirror-mode: browser` and the request is fired by `fetch()` **inside a real browser**
+that has already cleared the challenge:
+
+```bash
+curl -X POST "http://localhost:8000/api/auth/login" \
+  -H "x-hostname: protected-site.com" \
+  -H "x-mirror-mode: browser" \
+  -H "x-mirror-return-cookies: 1" \
+  -H "Cookie: __Host-session=abc" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"u","password":"p"}'
+```
+
+- The browser owns the headers only it can produce (`Cookie`, `User-Agent`, `Sec-Fetch-*`,
+  `Origin`, `Referer`, `Accept-Encoding`): pass your session cookies in `Cookie` and they are
+  seeded into the context *before* the first navigation, so the site does not hand out a fresh
+  anonymous session.
+- Redirects are followed by the browser; `x-cf-bypasser-final-url` reports where it landed.
+- A page cannot read `Set-Cookie`, so add `x-mirror-return-cookies: 1` to get the resulting jar
+  back as base64 JSON in `x-cf-bypasser-cookie-jar-b64`.
+- `x-cf-bypasser-mode` is `browser` (or `browser-pinned`) on the response, and failures answer
+  `502` with `{"detail": "Browser mirror failed: <reason>"}`.
+
+### Pinned browser sessions — `x-mirror-session`
+
+Tokens minted by a site can be bound to the browser that asked for them, so the follow-up has
+to come from the **same tab**; replaying it from another browser instance fails the binding
+check even when both were launched identically. Name a session and keep it:
+
+```bash
+# request 1: challenge
+curl "http://localhost:8000/api/auth/client-state?r=abc123" \
+  -H "x-hostname: protected-site.com" -H "x-mirror-mode: browser" -H "x-mirror-session: login-1"
+# request 2: answer it from the same tab (~10x faster: the tab is already solved)
+curl -X POST "http://localhost:8000/api/auth/client-state" \
+  -H "x-hostname: protected-site.com" -H "x-mirror-mode: browser" -H "x-mirror-session: login-1" \
+  -H "Content-Type: application/json" -d '{"t":"...","p":"..."}'
+```
+
+A pinned session owns one pooled browser for its lifetime: it is closed after
+`CF_MIRROR_PINNED_TTL` seconds of inactivity (default 120), at most
+`CF_MIRROR_MAX_PINNED` (default: pool size − 1) may exist at once, and the oldest is closed
+first when that cap is reached. Use it for a short multi-step handshake, not as a permanent
+connection.
+
 ## 🛡️ Turnstile token generation — `/turnstile`
 
 Generate Cloudflare Turnstile clearance tokens on-demand for target websites:
