@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -347,15 +348,37 @@ class RequestMirror:
             final["x-cf-bypasser-cookie-jar-b64"] = base64.urlsafe_b64encode(jar).decode("ascii")
         return final
 
+    @staticmethod
+    def pinned_key(hostname: str, raw: str) -> str:
+        """Registry key for a pinned session ("" when the caller named none).
+
+        The host is part of the key because a pinned tab is per-origin: reusing it for a second
+        host would make every fetch cross-origin (CORS-blocked) instead of the same-origin
+        request the caller asked for. Over-long keys are hashed rather than truncated, so two
+        different keys can never collapse into one session.
+        """
+        raw = (raw or "").strip()
+        if not raw:
+            return ""
+        if len(raw) > PINNED_MAX_KEY_LENGTH:
+            raw = hashlib.sha1(raw.encode("utf-8")).hexdigest()
+        return f"{hostname.lower()}|{raw}"
+
     def _pinned_lock_handle(self) -> asyncio.Lock:
         if self._pinned_lock is None:
             self._pinned_lock = asyncio.Lock()
         return self._pinned_lock
 
     async def _drop_pinned(self, key: str) -> None:
+        """Retire one pinned session. Closing must never take the caller down with it."""
         entry = self.pinned_sessions.pop(key, None)
-        if entry is not None:
+        if entry is None:
+            return
+        try:
             await self.bypasser.close_browser_session(entry[0])
+        except Exception as e:
+            # the slot is already back with the pool (close_browser_session releases in `finally`)
+            logging.warning(f"Closing pinned browser session '{key}' failed: {e}")
 
     async def _sweep_pinned(self) -> None:
         """Close pinned sessions that have been idle past the TTL, so their slots come back."""
@@ -371,7 +394,7 @@ class RequestMirror:
         Sweeping only when the next session opens is not enough — a client that walks away
         leaves its slot leased with no further pinned traffic to trigger the check.
         """
-        interval = max(0.2, min(self.pinned_ttl / 4, 30.0))
+        interval = max(0.2, min(self.pinned_ttl / 4, 10.0))
         while not self._closing:
             await asyncio.sleep(interval)
             try:
@@ -476,13 +499,14 @@ class RequestMirror:
         cookies = self.parse_cookie_header(self.control_value(headers, "cookie"))
         return_cookies = self.control_value(headers, "x-mirror-return-cookies").strip().lower() in TRUE_VALUES
         request_headers = self._browser_request_headers(headers or {})
-        session_key = self.control_value(headers, "x-mirror-session").strip()[:PINNED_MAX_KEY_LENGTH]
+        raw_session = self.control_value(headers, "x-mirror-session").strip()
+        pinned_key = self.pinned_key(hostname, raw_session)
 
-        if session_key:
+        if pinned_key:
             logging.info(f"Mirroring {method} request to {target_url} in pinned browser session "
-                         f"'{session_key}' ({len(cookies)} caller cookies)")
+                         f"'{raw_session}' ({len(cookies)} caller cookies)")
             data = await self._pinned_request(
-                session_key,
+                pinned_key,
                 proxy=proxy,
                 origin_url=origin_url,
                 cookies=cookies,
@@ -511,8 +535,8 @@ class RequestMirror:
         content = data.get("body") or b""
         status_code = int(data["status_code"])
         final_headers = self._browser_response_headers(data, content, return_cookies, mode=mode)
-        if session_key:
-            final_headers["x-cf-bypasser-session"] = session_key
+        if pinned_key:
+            final_headers["x-cf-bypasser-session"] = raw_session
 
         logging.info(f"Browser-mode request to {hostname}{path} completed with status {status_code} "
                      f"({len(content)} bytes, final {data.get('url')})")

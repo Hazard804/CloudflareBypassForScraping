@@ -144,6 +144,17 @@ A pinned session owns one pooled browser for its lifetime: it is closed after
 first when that cap is reached. Use it for a short multi-step handshake, not as a permanent
 connection.
 
+Three things to keep in mind:
+
+- **The key is scoped per host.** `x-mirror-session: login-1` against two different hosts is
+  two tabs, because a pinned tab only makes same-origin requests.
+- **The tab's cookie jar is authoritative.** Cookies sent after the first request are ignored
+  (the tab already holds the live session); read the jar back with
+  `x-mirror-return-cookies: 1` instead of trying to push cookies in.
+- **Keep at least two browsers.** A pinned session removes one from the shared pool, and
+  `/turnstile` needs one of its own — run with `--browsers 3` when you pin a session while
+  also solving Turnstile (the default is 3).
+
 ## 🛡️ Turnstile token generation — `/turnstile`
 
 Generate Cloudflare Turnstile clearance tokens on-demand for target websites:

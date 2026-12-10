@@ -201,3 +201,41 @@ async def test_cleanup_cancels_the_sweeper_and_closes_sessions():
     assert mirror._sweeper is None
     assert len(bypasser.closed) == 1
     assert not mirror.pinned_sessions
+
+
+@pytest.mark.asyncio
+async def test_same_key_on_another_host_does_not_reuse_the_tab():
+    """A pinned tab is per-origin: reusing it for another host would be a cross-origin fetch."""
+    mirror, bypasser = make_mirror(size=3)
+    mirror.max_pinned = 3
+    await replay(mirror)
+    await mirror.mirror_request(
+        method="POST",
+        path="/api/auth/client-state",
+        query_string="r=abc",
+        headers={**HEADERS, "x-hostname": "other.test"},
+        hostname="other.test",
+        body=b'{"t": "1"}',
+    )
+
+    assert len(bypasser.opened) == 2
+    assert bypasser.opened[1][0] == "https://other.test/"
+    await close(mirror)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_close_does_not_break_the_next_open():
+    class FailingClose(FakePinnedBypasser):
+        async def close_browser_session(self, session):
+            await super().close_browser_session(session)
+            raise RuntimeError("dispose failed")
+
+    bypasser = FailingClose(size=2)
+    mirror = RequestMirror(bypasser=bypasser)
+    await replay(mirror)   # cap = 1, so the next key evicts this one
+
+    status, headers, _ = await replay(mirror, headers={**HEADERS, "x-mirror-session": "login-2"})
+
+    assert status == 200
+    assert headers["x-cf-bypasser-session"] == "login-2"
+    await close(mirror)

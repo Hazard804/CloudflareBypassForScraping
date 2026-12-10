@@ -454,7 +454,7 @@ class CFBypasser:
 
     async def close_browser_session(self, session: PinnedBrowserSession) -> None:
         """Dispose the pinned context, then hand its slot back (any cleanup failure recycles it)."""
-        if session is None:
+        if session is None or getattr(session, "slot", None) is None:
             return
         try:
             await self.pool.run(session.close)
