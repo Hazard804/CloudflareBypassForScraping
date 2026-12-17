@@ -20,7 +20,9 @@ RUN mkdir -p /out/lib && find /opt/brave.com/brave/locales -type f ! -name 'en-U
     && cp -a --parents /etc/fonts /usr/share/fonts/truetype/liberation /usr/share/fontconfig /usr/bin/tini /out/lib/
 
 FROM python:3.12-slim
-ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+# glibc otherwise opens up to 8 arenas per core for this many-threaded process, which inflates
+# resident memory with freed-but-retained heap; two arenas keep RSS closer to the live set.
+ENV MALLOC_ARENA_MAX=2 PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 COPY --from=brave /out/lib/ /
 COPY --from=brave /opt/brave.com/brave /opt/brave.com/brave
 # fail the build, not the first request, if Brave can't start with the trimmed library set

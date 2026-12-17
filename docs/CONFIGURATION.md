@@ -62,9 +62,23 @@ The browser solves the challenge, but the replayed request is sent by `curl_cffi
 | `CF_HTML_SETTLE_MAX` | `10` | Longest `/html` waits for the page to settle, in seconds. |
 | `CF_FETCH_MAX_BYTES` | `52428800` | Largest response `/fetch` returns (50 MB). |
 | `CF_BROWSER_NO_SANDBOX` | `false` (`true` in Docker) | Pass `--no-sandbox`; needed inside containers under Docker's default seccomp profile. Applied automatically when running as root. The browser loads URLs your clients choose, so treat the container as untrusted: it runs as a non-root user and holds no secrets, and you can re-enable the sandbox by running with a seccomp profile that allows user namespaces and setting this to `false`. |
+| `CF_BROWSER_DISABLE_GPU` | `false` | Optional extra memory saving: pass `--disable-gpu`. Measured ~60 MB less per browser (the GPU process shrinks), but it changes software rendering/WebGL details, so it is opt-in and worth re-testing against the sites you scrape. |
+| `CF_BROWSER_EXTRA_ARGS` | unset | Extra Chromium/Brave switches, shell-split (e.g. `--renderer-process-limit=1`). Useful for tuning memory versus isolation; no validation is applied. |
 | `PORT` | `8000` | Port the server listens on (same as `--port`); the Docker healthcheck follows it. |
 
 Brave's own telemetry/update hosts (`brave.com`, `bravesoftware.com`, `brave.software` and their subdomains) are always blocked: unresolvable in the browser and refused by the proxy relay. Brave's telemetry can't be disabled any other way. As a consequence, Brave's own websites can't be scraped.
+
+### Memory footprint
+
+Most resident memory is Brave itself. A pool of 3 headless browsers idles at roughly 1.0 GB total (≈325 MB per browser) plus the Python process, where the same pool formerly sat at ≈490 MB per browser:
+
+- **Startup tab closed** after attach. Brave otherwise keeps a `chrome://newtab` renderer alive for the whole browser lifetime (≈100–130 MB per browser); the pool only ever uses its own disposable context tabs. Doing this does not change page behaviour or add per-request latency.
+- **Unused background services disabled** in `browser_args` (sync, component updates, background networking, extensions, crash reporting, translate/optimization hints, etc.), saving ≈15–20 MB per browser with no effect on challenge solving.
+- **Bounded transfers**: `/fetch`, browser-mode mirrors and large request bodies (> 1 MiB) move through the DevTools channel in 1 MiB chunks instead of one JSON+base64 blob. For a 20 MB `/fetch` this cuts the peak Python RSS increase from ≈130 MB to ≈45 MB and the browser-tree peak by roughly 300 MB; responses ≤ 1 MiB keep the original single round-trip, and large transfers complete within a few percent of the single-shot time.
+- **Recycle leak fixed**: quitting/recycling a browser now also clears DrissionPage's process-wide `BrowserDriver.BROWSERS`/tab/frame registries, which otherwise retained a dead `Chromium` object graph on every browser restart; the in-flight cookie-solve lock registry and `/cache/clear` pinned-session state are also bounded/usable after clearing.
+- The Docker image sets `MALLOC_ARENA_MAX=2` (glibc) so the many-threaded Python process does not retain per-arena heap after large buffers are freed. When running `server.py` directly on Linux, export `MALLOC_ARENA_MAX=2` before starting it for the same effect.
+
+If you need an even smaller footprint, `CF_BROWSER_DISABLE_GPU=1` saves another ≈60 MB per browser; `CF_BROWSER_EXTRA_ARGS="--renderer-process-limit=1"` trades some process isolation for a few tens of MB per active page. Both are opt-in because they may affect rendering characteristics or crash isolation.
 
 ## Proxies
 

@@ -257,6 +257,23 @@ def solve(tab: Any, url: str, log: Callable[[str], None] = logging.info) -> Chal
         return ChallengeResult(False, False, status, STATE_ERROR)
 
 
+def _html_length_in_page(tab: Any) -> Optional[int]:
+    """Serialized document length without shipping the document over CDP; None if unavailable."""
+    try:
+        raw = tab.run_js(
+            "return 'cfb:' + ((document.documentElement && "
+            "document.documentElement.outerHTML.length) || 0);"
+        )
+    except Exception:
+        return None
+    if isinstance(raw, str) and raw.startswith("cfb:"):
+        try:
+            return int(raw[4:])
+        except ValueError:
+            return None
+    return None
+
+
 def stable_html(tab: Any) -> str:
     """Return the page HTML once its size stops changing, so JS renders deterministically."""
     try:
@@ -264,11 +281,27 @@ def stable_html(tab: Any) -> str:
     except Exception:
         pass
 
-    html = tab.html
     if HTML_SETTLE_STABLE_ROUNDS <= 0 or HTML_SETTLE_POLL_SECONDS <= 0:
-        return html
+        return tab.html
 
     deadline = monotonic() + HTML_SETTLE_MAX_SECONDS
+    current_len = _html_length_in_page(tab) if hasattr(tab, "run_js") else None
+    if current_len is not None:
+        # Poll just the serialized length (a few bytes per call) and transfer the document
+        # once at the end, instead of copying the full HTML over CDP on every settle round.
+        stable = 0
+        while stable < HTML_SETTLE_STABLE_ROUNDS and monotonic() < deadline:
+            sleep(HTML_SETTLE_POLL_SECONDS)
+            latest = _html_length_in_page(tab)
+            if latest is None:
+                break
+            stable = stable + 1 if latest == current_len else 0
+            current_len = latest
+        return tab.html
+
+    # Fallback for lightweight test doubles (and pages whose JS context is gone): compare the
+    # actual snapshots, as before.
+    html = tab.html
     stable = 0
     while stable < HTML_SETTLE_STABLE_ROUNDS and monotonic() < deadline:
         sleep(HTML_SETTLE_POLL_SECONDS)
@@ -281,18 +314,113 @@ def stable_html(tab: Any) -> str:
     return html
 
 
+# Large responses are read out of the page in bounded chunks instead of one giant JSON/base64
+# blob, so neither the renderer nor the Python process has to hold several copies of the body.
+# Payloads up to the inline limit still take the original single round-trip, so small responses
+# (the common case) pay no extra latency.
+INLINE_TRANSFER_BYTES = 1024 * 1024
+TRANSFER_CHUNK_BYTES = 1024 * 1024
+
 # returns a JSON string: run_js hands back objects by reference, strings by value
 _FETCH_JS = """
-async function(url, maxBytes) {
+async function(url, maxBytes, inlineMax) {
     const r = await fetch(url, {credentials: 'include', redirect: 'follow'});
+    const declared = Number(r.headers.get('content-length') || 0);
+    if (declared > maxBytes) {
+        try { if (r.body) await r.body.cancel(); } catch (e) {}
+        return JSON.stringify({error: 'too large', size: declared});
+    }
     const buf = await r.arrayBuffer();
     if (buf.byteLength > maxBytes) return JSON.stringify({error: 'too large', size: buf.byteLength});
-    const bytes = new Uint8Array(buf);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    return JSON.stringify({status: r.status, type: r.headers.get('content-type'), url: r.url, body: btoa(bin)});
+    const meta = {status: r.status, type: r.headers.get('content-type'), url: r.url};
+    if (buf.byteLength <= inlineMax) {
+        const bytes = new Uint8Array(buf);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        meta.body = btoa(bin);
+        return JSON.stringify(meta);
+    }
+    window.__cfbTransfer = {bytes: new Uint8Array(buf), size: buf.byteLength};
+    meta.pending = true;
+    meta.size = buf.byteLength;
+    return JSON.stringify(meta);
 }
 """
+
+# Reads [offset, offset+size) out of the buffer parked by the fetch/request helpers and returns
+# it base64-encoded as a plain string (no JSON wrapper around the payload).
+_READ_TRANSFER_CHUNK_JS = """
+function(offset, size) {
+    const t = window.__cfbTransfer;
+    if (!t) return '';
+    const bytes = t.bytes;
+    const end = Math.min(bytes.length, offset + size);
+    if (offset >= end) return '';
+    const parts = [];
+    for (let i = offset; i < end; i += 0x8000) {
+        parts.push(String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + 0x8000, end))));
+    }
+    return btoa(parts.join(''));
+}
+"""
+
+# Stage a large request body chunk-by-chunk instead of passing one huge base64 argument through
+# the DevTools socket. Each chunk is decoded and kept as a Uint8Array; the request helper turns
+# the parts into a Blob right before fetch().
+_UPLOAD_INIT_JS = "window.__cfbUpload = {parts: [], size: 0};"
+
+_UPLOAD_CHUNK_JS = """
+function(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    window.__cfbUpload.parts.push(bytes);
+    window.__cfbUpload.size += bytes.length;
+    return window.__cfbUpload.size;
+}
+"""
+
+_CLEAR_TRANSFER_JS = "window.__cfbTransfer = null; window.__cfbUpload = null;"
+
+
+def _read_pending_body(tab: Any, result: Dict[str, Any]) -> bytes:
+    """Pull a chunked body out of the page, then clear the page-side buffer."""
+    size = int(result.get("size") or 0)
+    if size <= 0:
+        return b""
+    out = bytearray(size)
+    view = memoryview(out)
+    offset = 0
+    try:
+        while offset < size:
+            chunk_b64 = tab.run_js(
+                _READ_TRANSFER_CHUNK_JS, offset, TRANSFER_CHUNK_BYTES,
+                timeout=DEFAULT_TIMEOUT_MS / 1000,
+            )
+            if isinstance(chunk_b64, dict):
+                chunk_b64 = chunk_b64.get("value")
+            if not isinstance(chunk_b64, str) or not chunk_b64:
+                raise ValueError(f"transfer ended early at {offset}/{size} bytes")
+            data = base64.b64decode(chunk_b64)
+            if not data:
+                raise ValueError(f"transfer returned empty data at {offset}/{size} bytes")
+            end = min(offset + len(data), size)
+            view[offset:end] = data[:end - offset]
+            offset = end
+        return bytes(out)
+    finally:
+        try:
+            tab.run_js(_CLEAR_TRANSFER_JS, timeout=5)
+        except Exception:
+            pass
+
+
+def _stage_upload(tab: Any, body: bytes) -> None:
+    """Feed a large request body into the page in bounded base64 chunks."""
+    tab.run_js(_UPLOAD_INIT_JS, timeout=DEFAULT_TIMEOUT_MS / 1000)
+    for offset in range(0, len(body), TRANSFER_CHUNK_BYTES):
+        chunk = base64.b64encode(body[offset:offset + TRANSFER_CHUNK_BYTES]).decode("ascii")
+        tab.run_js(_UPLOAD_CHUNK_JS, chunk, timeout=DEFAULT_TIMEOUT_MS / 1000)
 
 
 def origin_of(url: str) -> str:
@@ -302,15 +430,18 @@ def origin_of(url: str) -> str:
 
 def fetch_in_page(tab: Any, url: str, max_bytes: int) -> Dict[str, Any]:
     """Fetch url from inside the page: browser cookies, TLS fingerprint and JS-set state apply."""
-    raw = tab.run_js(_FETCH_JS, url, max_bytes, timeout=DEFAULT_TIMEOUT_MS / 1000)
+    raw = tab.run_js(_FETCH_JS, url, max_bytes, INLINE_TRANSFER_BYTES,
+                     timeout=DEFAULT_TIMEOUT_MS / 1000)
     result = json.loads(raw) if isinstance(raw, str) else raw
     if result.get("error"):
         raise ValueError(f"fetch failed: {result['error']} ({result.get('size')} bytes)")
+    body = (_read_pending_body(tab, result) if result.get("pending")
+            else base64.b64decode(result["body"]))
     return {
         "status_code": result["status"],
         "content_type": result.get("type") or "application/octet-stream",
         "url": result["url"],
-        "body": base64.b64decode(result["body"]),
+        "body": body,
     }
 
 
@@ -320,30 +451,45 @@ def fetch_in_page(tab: Any, url: str, max_bytes: int) -> Dict[str, Any]:
 # replayed request from curl_cffi cannot (fetch-metadata and TLS are the browser's own).
 # Headers travel as a JSON string so DrissionPage never has to serialize a dict argument.
 _REQUEST_JS = """
-async function(method, url, headersJson, bodyB64, maxBytes) {
+async function(method, url, headersJson, bodyB64, maxBytes, inlineMax, useUpload) {
     const init = {method: method, headers: JSON.parse(headersJson), credentials: 'include', redirect: 'follow'};
-    if (bodyB64) {
+    if (useUpload && window.__cfbUpload) {
+        init.body = new Blob(window.__cfbUpload.parts);
+        window.__cfbUpload = null;
+    } else if (bodyB64) {
         const bin = atob(bodyB64);
         const bytes = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
         init.body = bytes;
     }
     const r = await fetch(url, init);
+    const declared = Number(r.headers.get('content-length') || 0);
+    if (declared > maxBytes) {
+        try { if (r.body) await r.body.cancel(); } catch (e) {}
+        return JSON.stringify({error: 'too large', size: declared});
+    }
     const buf = await r.arrayBuffer();
     if (buf.byteLength > maxBytes) return JSON.stringify({error: 'too large', size: buf.byteLength});
-    const bytes = new Uint8Array(buf);
-    let bin = '';
-    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
     const hdrs = {};
     r.headers.forEach((value, key) => { hdrs[key] = value; });
-    return JSON.stringify({
+    const meta = {
         status: r.status,
         type: r.headers.get('content-type'),
         url: r.url,
         redirected: r.redirected,
         headers: hdrs,
-        body: btoa(bin),
-    });
+    };
+    if (buf.byteLength <= inlineMax) {
+        const bytes = new Uint8Array(buf);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+        meta.body = btoa(bin);
+        return JSON.stringify(meta);
+    }
+    window.__cfbTransfer = {bytes: new Uint8Array(buf), size: buf.byteLength};
+    meta.pending = true;
+    meta.size = buf.byteLength;
+    return JSON.stringify(meta);
 }
 """
 
@@ -362,21 +508,34 @@ def request_in_page(
     status and Location are unreadable, so a browser-mode mirror reports the document it landed
     on instead of the intermediate 3xx.
     """
-    payload = base64.b64encode(body).decode() if body else ""
-    raw = tab.run_js(
-        _REQUEST_JS, method.upper(), url, json.dumps(headers or {}), payload, max_bytes,
-        timeout=DEFAULT_TIMEOUT_MS / 1000,
-    )
-    result = json.loads(raw) if isinstance(raw, str) else raw
-    if result.get("error"):
-        raise ValueError(f"request failed: {result['error']} ({result.get('size')} bytes)")
+    upload = bool(body) and len(body) > INLINE_TRANSFER_BYTES
+    payload = "" if upload else (base64.b64encode(body).decode() if body else "")
+    try:
+        if upload:
+            _stage_upload(tab, body)
+        raw = tab.run_js(
+            _REQUEST_JS, method.upper(), url, json.dumps(headers or {}), payload, max_bytes,
+            INLINE_TRANSFER_BYTES, upload,
+            timeout=DEFAULT_TIMEOUT_MS / 1000,
+        )
+        result = json.loads(raw) if isinstance(raw, str) else raw
+        if result.get("error"):
+            raise ValueError(f"request failed: {result['error']} ({result.get('size')} bytes)")
+        response_body = (_read_pending_body(tab, result) if result.get("pending")
+                         else base64.b64decode(result["body"]))
+    finally:
+        if upload:
+            try:
+                tab.run_js(_CLEAR_TRANSFER_JS, timeout=5)
+            except Exception:
+                pass
     return {
         "status_code": result["status"],
         "content_type": result.get("type") or "application/octet-stream",
         "url": result["url"],
         "redirected": bool(result.get("redirected")),
         "headers": result.get("headers") or {},
-        "body": base64.b64decode(result["body"]),
+        "body": response_body,
     }
 
 

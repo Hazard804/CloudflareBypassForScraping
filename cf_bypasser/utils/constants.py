@@ -1,4 +1,5 @@
 import os
+import shlex
 
 APP_VERSION = "3.0.0"
 DEFAULT_CACHE_FILE = "cf_cookie_cache.json"
@@ -35,6 +36,10 @@ BROWSER_COUNT = int(os.environ.get("CF_BROWSERS", "3"))
 HEADLESS = _env_bool("CF_HEADLESS", True)
 BROWSER_PATH = os.environ.get("CF_BROWSER_PATH") or None  # Brave; auto-detected when unset
 BROWSER_NO_SANDBOX = _env_bool("CF_BROWSER_NO_SANDBOX", False)
+# Opt-in extra memory knobs (see docs/CONFIGURATION.md): --disable-gpu drops the GPU process
+# (~60 MB per browser) but changes rendering/WebGL details, so it stays off unless asked for.
+BROWSER_DISABLE_GPU = _env_bool("CF_BROWSER_DISABLE_GPU", False)
+BROWSER_EXTRA_ARGS = shlex.split(os.environ.get("CF_BROWSER_EXTRA_ARGS", ""))
 # Brave's own telemetry/update hosts (P3A, variations, updater); always blocked
 BRAVE_DOMAINS = ("brave.com", "bravesoftware.com", "brave.software")
 JOB_TIMEOUT_SECONDS = float(os.environ.get("CF_JOB_TIMEOUT", "120"))  # > sum of the inner timeouts

@@ -639,6 +639,25 @@ class RequestMirror:
                     logging.error(traceback.format_exc())
                     raise
 
+    async def clear_sessions(self):
+        """Close pinned browser sessions and cached HTTP sessions, keeping the mirror usable.
+
+        Called by `/cache/clear`; unlike `cleanup()` it must not mark the mirror as closing,
+        otherwise the pinned-session sweeper is never restarted and future pinned sessions
+        would keep their browser slots past the TTL.
+        """
+        for key in list(self.pinned_sessions):
+            try:
+                await self._drop_pinned(key)
+            except Exception as e:
+                logging.error(f"Error closing pinned session {key}: {e}")
+        for session in list(self.session_cache.values()):
+            try:
+                await session.close()
+            except Exception as e:
+                logging.error(f"Error closing session: {e}")
+        self.session_cache.clear()
+
     async def cleanup(self):
         """Close mirror HTTP sessions and pinned browser sessions (the pool is its owner's job)."""
         self._closing = True
@@ -649,14 +668,4 @@ class RequestMirror:
             except asyncio.CancelledError:
                 pass
             self._sweeper = None
-        for key in list(self.pinned_sessions):
-            try:
-                await self._drop_pinned(key)
-            except Exception as e:
-                logging.error(f"Error closing pinned session {key}: {e}")
-        for session in self.session_cache.values():
-            try:
-                await session.close()
-            except Exception as e:
-                logging.error(f"Error closing session: {e}")
-        self.session_cache.clear()
+        await self.clear_sessions()

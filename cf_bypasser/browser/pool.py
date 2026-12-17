@@ -16,6 +16,8 @@ from DrissionPage import Chromium, ChromiumOptions
 
 from cf_bypasser.utils.constants import (
     BROWSER_COUNT,
+    BROWSER_DISABLE_GPU,
+    BROWSER_EXTRA_ARGS,
     BROWSER_MAX_JOBS,
     BRAVE_DOMAINS,
     BROWSER_NO_SANDBOX,
@@ -97,13 +99,34 @@ def launch_chromium(headless: bool = HEADLESS, browser_path: Optional[str] = Non
             _headless_ua = ua.replace("HeadlessChrome", "Chrome")
             _quit_browser(browser)
             browser = _launch(headless, browser_path, _headless_ua)
+    if headless:
+        # Brave opens a New Tab startup page that would otherwise keep a whole renderer
+        # process (~100 MB per browser) alive for the browser's entire lifetime. Jobs only
+        # ever use their own context tabs, so close it once the browser is attached.
+        _close_startup_tabs(browser)
     return browser
+
+
+def _close_startup_tabs(browser: Any) -> None:
+    """Close the startup page(s) Brave opens at launch; never fails the launch."""
+    try:
+        targets = browser._run_cdp("Target.getTargets").get("targetInfos", [])
+    except Exception as e:
+        logging.debug(f"Could not list startup targets: {e}")
+        return
+    for info in targets:
+        if info.get("type") not in ("page", "webview"):
+            continue
+        try:
+            browser._run_cdp("Target.closeTarget", targetId=info["targetId"])
+        except Exception as e:
+            logging.debug(f"Could not close startup target {info.get('targetId')}: {e}")
 
 
 def browser_args(locale: str) -> List[str]:
     # Brave's telemetry can't be switched off; make its hosts unresolvable instead
     rules = ", ".join(f"MAP {h} ~NOTFOUND" for d in BRAVE_DOMAINS for h in (d, f"*.{d}"))
-    return [
+    args = [
         "--no-first-run",
         "--no-default-browser-check",
         "--disable-dev-shm-usage",
@@ -113,7 +136,28 @@ def browser_args(locale: str) -> List[str]:
         # plain list: the browser adds the q= weights itself
         f"--accept-lang={accept_language(locale).replace(';q=0.9', '')}",
         f"--host-resolver-rules={rules}",
+        # Background services the pool never uses. Turning them off costs nothing functionally
+        # (each browser is a disposable scraping context) and avoids extra utility/renderer
+        # buffers and background network workers (~15-20 MB per browser, measured).
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--disable-default-apps",
+        "--disable-extensions",
+        "--disable-component-extensions-with-background-pages",
+        "--disable-client-side-phishing-detection",
+        "--disable-domain-reliability",
+        "--metrics-recording-only",
+        "--no-pings",
+        "--disable-breakpad",
+        "--disable-crash-reporter",
+        "--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,"
+        "CalculateNativeWinOcclusion,AutofillServerCommunication,CertificateTransparencyComponentUpdater",
     ]
+    if BROWSER_DISABLE_GPU:
+        args.append("--disable-gpu")
+    args.extend(BROWSER_EXTRA_ARGS)
+    return args
 
 
 def _free_port() -> int:
@@ -215,6 +259,70 @@ def _kill_tree(pid: Optional[int]) -> None:
     psutil.wait_procs(procs, timeout=5)
 
 
+def _release_driver_caches(browser: Any) -> None:
+    """Drop DrissionPage's process-wide references to a browser that was just quit.
+
+    DrissionPage registers every launch in `Chromium._BROWSERS` and `BrowserDriver.BROWSERS`
+    and only pops the first when the DevTools socket closes. The `BrowserDriver.BROWSERS` entry
+    keeps the dead Chromium object (and its tab/driver bookkeeping) reachable forever, so each
+    browser recycle leaked one browser object graph. Clean the registries and leftover
+    driver/tab/frame references explicitly; best-effort so cleanup can never fail a request.
+    """
+    browser_id = getattr(browser, "id", None)
+    try:
+        from DrissionPage._base.driver import BrowserDriver
+        if browser_id is not None:
+            BrowserDriver.BROWSERS.pop(browser_id, None)
+    except Exception:
+        pass
+    try:
+        from DrissionPage._base.chromium import Chromium
+        if browser_id is not None:
+            Chromium._BROWSERS.pop(browser_id, None)
+    except Exception:
+        pass
+    try:
+        from DrissionPage._pages.chromium_tab import ChromiumTab
+        from cf_bypasser.core.challenge import forget_frames
+
+        for tab_id, tab in list(ChromiumTab._TABS.items()):
+            if getattr(tab, "_browser", None) is browser:
+                try:
+                    forget_frames(tab)
+                except Exception:
+                    pass
+                ChromiumTab._TABS.pop(tab_id, None)
+    except Exception:
+        pass
+    # stop any driver whose tab was never cleaned by a target-destroyed event
+    for drivers in list((getattr(browser, "_all_drivers", None) or {}).values()):
+        for driver in list(drivers):
+            try:
+                if getattr(driver, "is_running", False):
+                    driver.stop()
+            except Exception:
+                pass
+    for driver in list((getattr(browser, "_drivers", None) or {}).values()):
+        try:
+            if getattr(driver, "is_running", False):
+                driver.stop()
+        except Exception:
+            pass
+    for attr in ("_all_drivers", "_drivers", "_frames", "_relation"):
+        value = getattr(browser, attr, None)
+        if isinstance(value, dict):
+            value.clear()
+    try:
+        dl_mgr = getattr(browser, "_dl_mgr", None)
+        if dl_mgr is not None:
+            for attr in ("_tab_missions", "_flags", "_waiting_tab"):
+                value = getattr(dl_mgr, attr, None)
+                if isinstance(value, (dict, set)):
+                    value.clear()
+    except Exception:
+        pass
+
+
 def _quit_browser(browser: Any) -> None:
     """Close the browser; never raises and never leaves its process tree behind."""
     pid = getattr(browser, "process_id", None)
@@ -227,6 +335,7 @@ def _quit_browser(browser: Any) -> None:
         _kill_profile(profile)
     else:
         _kill_tree(pid)
+    _release_driver_caches(browser)
 
 
 class BrowserSlot:

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
@@ -28,13 +29,30 @@ from cf_bypasser.utils.security import redact_proxy
 _inflight_locks: dict = {}
 
 
-def _inflight_lock(key: str) -> asyncio.Lock:
+@asynccontextmanager
+async def _inflight(key: str):
+    """Serialize same-URL solves, dropping the lock once no request is waiting on it.
+
+    A plain per-key lock registry grows forever on a server that sees many distinct
+    hosts/proxies; reference counting keeps only the locks that are actually in use.
+    """
+    loop = asyncio.get_running_loop()
     registry = per_loop(_inflight_locks, dict)
-    lock = registry.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        registry[key] = lock
-    return lock
+    entry = registry.get(key)
+    if entry is None:
+        entry = [asyncio.Lock(), 0]
+        registry[key] = entry
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            yield
+    finally:
+        entry[1] -= 1
+        if entry[1] <= 0:
+            if registry.get(key) is entry:
+                registry.pop(key, None)
+            if not registry:
+                _inflight_locks.pop(loop, None)
 
 
 class CFBypasser:
@@ -293,7 +311,7 @@ class CFBypasser:
             # nothing to share between waiters, so don't serialize same-host requests
             return await self._run_in_browser(url, proxy, key, restore_cookies=False, mode="cookies")
 
-        async with _inflight_lock(key):
+        async with _inflight(key):
             # another waiter may have populated the cache while we queued; with bypass_cache,
             # only cookies generated after this request arrived count as fresh
             cached = await self._read_valid_cache(key, proxy)

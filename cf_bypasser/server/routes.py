@@ -274,7 +274,7 @@ def setup_routes(app: FastAPI):
                 logger.info(f"Cleared {cleared_entries} cache entries")
 
             if mirror:
-                await mirror.cleanup()
+                await mirror.clear_sessions()
                 logger.info("Cleaned up mirror sessions")
 
             return CacheClearResponse(
