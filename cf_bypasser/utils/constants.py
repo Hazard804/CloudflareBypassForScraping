@@ -31,9 +31,11 @@ HTML_SETTLE_STABLE_ROUNDS = int(os.environ.get("CF_HTML_SETTLE_STABLE_ROUNDS", "
 HTML_SETTLE_MAX_SECONDS = float(os.environ.get("CF_HTML_SETTLE_MAX", "10"))
 CONTEXT_CLOSE_TIMEOUT_SECONDS = 30
 BROWSER_COUNT = int(os.environ.get("CF_BROWSERS", "3"))
-# Headless by default: the pool exists to serve unattended hosts, where there is no
-# desktop session and a headed tab dies on its own. Set CF_HEADLESS=false to watch it.
-HEADLESS = _env_bool("CF_HEADLESS", True)
+# Headful by default, matching upstream: Cloudflare flags headless Brave (on 1080 the
+# Turnstile checkbox is clicked but never clears headless, while headful passes in ~10s).
+# Unattended hosts should run headful on a virtual display (Xvfb); set CF_HEADLESS=true only
+# when a site is known not to care.
+HEADLESS = _env_bool("CF_HEADLESS", False)
 BROWSER_PATH = os.environ.get("CF_BROWSER_PATH") or None  # Brave; auto-detected when unset
 BROWSER_NO_SANDBOX = _env_bool("CF_BROWSER_NO_SANDBOX", False)
 # Opt-in extra memory knobs (see docs/CONFIGURATION.md): --disable-gpu drops the GPU process
