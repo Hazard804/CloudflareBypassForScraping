@@ -20,6 +20,51 @@ One line of code. Instant data access
 
 [Claim your free trial](https://scrape.do/?utm_source=github&utm_medium=cfbypass)
 
+### IPnivo
+
+<a href="https://www.ipnivo.com/?utm_source=github&utm_medium=sponsorship&utm_campaign=sarperavci"><img src="https://github.com/sarperavci/CloudflareBypassForScraping/releases/download/sponsor-assets/ipnivo-banner.png" /></a>
+
+[IPnivo](https://www.ipnivo.com/?utm_source=github&utm_medium=sponsorship&utm_campaign=sarperavci): Residential proxies with IP rotation. Spread requests across a large pool, stay under per-IP rate limits, and see fewer CAPTCHAs.
+
+- 🏠 Real and clean residential IPs
+- 🌍 Country, state, city, and ASN-level targeting
+- 🔄 Flexible IP rotation and sticky sessions
+- 🔌 HTTP(S) and SOCKS5 support with high concurrency
+
+Works with CloudflareBypass via proxy / `x-proxy`.
+
+[Power your web scraping from $0.28/GB →](https://www.ipnivo.com/?utm_source=github&utm_medium=sponsorship&utm_campaign=sarperavci)
+
+### Swiftproxy
+
+<a href="https://www.swiftproxy.net/?ref=sarperavci"><img src="https://github.com/sarperavci/CloudflareBypassForScraping/releases/download/sponsor-assets/swiftproxy-banner.png" /></a>
+
+[Swiftproxy](https://www.swiftproxy.net/?ref=sarperavci): Global residential proxies for web scraping. Access websites across 220+ locations with 90M+ clean residential IPs.
+
+- 🏠 Clean residential IPs with country, state, and city-level targeting
+- 🔄 Flexible IP rotation and sticky sessions
+- 🔌 HTTP(S) and SOCKS5 support, ideal for web scraping and Cloudflare-protected website access
+
+Non-expiring residential proxy traffic. Free testing available, with 10% off using code `PROXY90`.
+
+[Power your web scraping with Swiftproxy →](https://www.swiftproxy.net/?ref=sarperavci)
+
+### FlewIP
+
+<a href="https://flewip.com/?utm_source=sarperavci&utm_medium=referral&utm_campaign=sarperavci"><img src="https://github.com/sarperavci/CloudflareBypassForScraping/releases/download/sponsor-assets/flewip-banner.png" /></a>
+
+[FlewIP](https://flewip.com/?utm_source=sarperavci&utm_medium=referral&utm_campaign=sarperavci) provides fast, reliable proxies for web scraping across 190+ countries. Stable connections, affordable prices, seamless data collection.
+
+Scrape more. Spend less.
+
+- 💰 Residential Proxies from $0.18/GB
+- 🌐 Static ISP Proxies at $5/IP/month
+- 🔄 Automatic IP Rotation & Sticky Sessions
+- ⚡ Stable, High-Speed Connections
+- 🎁 Free Trial Available
+
+[Power your web scraping with FlewIP →](https://flewip.com/?utm_source=sarperavci&utm_medium=referral&utm_campaign=sarperavci)
+
 ---
 
 

@@ -81,6 +81,12 @@ INTERACTIVE_TITLES = (
     "正在验证",
 )
 
+# inline on every running interstitial, gone once cleared -- unlike /cdn-cgi/challenge-platform/,
+# which a cleared page still loads for scoring. the "just a moment" title lags the HTML through a
+# slow proxy, so without this is_bypassed reports success on the first poll, before the checkbox
+# is ever clicked, and no cf_clearance is ever minted (#131).
+CHALLENGE_ACTIVE_MARKER = "_cf_chl_opt"
+
 _NAV_STATUS_JS = "return (performance.getEntriesByType('navigation')[0] || {}).responseStatus || 0"
 
 
@@ -167,6 +173,10 @@ def is_bypassed(tab: Any, log: Callable[[str], None] = logging.info) -> bool:
         if any(marker in (tab.title or "").lower() for marker in INTERACTIVE_TITLES):
             return False
         lowered = tab.html.lower()
+        # #131: an interstitial that still carries window._cf_chl_opt is not cleared yet; the
+        # "just a moment" title can lag behind the HTML over a slow proxy.
+        if CHALLENGE_ACTIVE_MARKER in lowered:
+            return False
         if any(marker in lowered for marker in INTERACTIVE_MARKERS):
             return False
         return not any(marker in lowered for marker in BLOCK_MARKERS)
