@@ -55,7 +55,8 @@ The browser solves the challenge, but the replayed request is sent by `curl_cffi
 | Variable | Default | Description |
 |---|---|---|
 | `CF_BROWSER_PATH` | auto-detect | Path to the Brave executable. When unset, the standard macOS/Linux install locations are tried; startup fails if Brave isn't found. |
-| `CF_HEADLESS` | `false` | Run Brave headless. Same as `server.py --headless`. Cloudflare flags headless browsers (the Turnstile checkbox is clicked but never clears), so leave it off and use a virtual display such as Xvfb on unattended hosts; Docker already runs headful under Xvfb. |
+| `CF_HEADLESS` | `false` | Run Brave headless. Same as `server.py --headless`. Headless is blocked by Cloudflare: on real challenge pages the checkbox is clicked but never clears (tested on 1080xin.com, nopecha.com/demo/cloudflare and scrapingcourse.com; even with `--headless=new`, GPU and CDP UA client hints, all return `challenge_timeout`). Leave it off; the container runs headful under Xvfb, and on Windows headful automatically runs on a hidden desktop (see `CF_HIDDEN_DESKTOP`). |
+| `CF_HIDDEN_DESKTOP` | `true` on Windows, `false` elsewhere | Keep headful browsers on a separate, invisible Windows desktop (`CreateDesktop` + `STARTUPINFO.lpDesktop`): no browser window or taskbar entry appears on the user's desktop, while the page still sees the real display, GPU and UA client hints that Cloudflare accepts. Ignored with `--headless` and on macOS/Linux. Set to `false` to show the window while debugging. |
 | `CF_LOCALE` | `en-US` | Browser language (`--lang`/`Accept-Language`) and the `Accept-Language` sent by request mirroring. Match it to your proxy's region. |
 | `CF_HTML_SETTLE_POLL` | `0.5` | Seconds between HTML snapshots while `/html` waits for the page to stop changing. |
 | `CF_HTML_SETTLE_STABLE_ROUNDS` | `2` | Identical snapshots in a row needed before `/html` returns. |

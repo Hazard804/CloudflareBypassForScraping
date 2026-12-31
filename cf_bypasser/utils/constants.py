@@ -36,6 +36,11 @@ BROWSER_COUNT = int(os.environ.get("CF_BROWSERS", "3"))
 # Unattended hosts should run headful on a virtual display (Xvfb); set CF_HEADLESS=true only
 # when a site is known not to care.
 HEADLESS = _env_bool("CF_HEADLESS", False)
+# On Windows there is no Xvfb. Keep the headful browser (the only mode Cloudflare accepts)
+# on a separate, invisible Windows desktop instead: no window or taskbar entry shows up on
+# the user's desktop, while the page still sees a real display, GPU and fingerprint.
+# Ignored with --headless. Set CF_HIDDEN_DESKTOP=false to show the window while debugging.
+HIDDEN_DESKTOP = _env_bool("CF_HIDDEN_DESKTOP", os.name == "nt")
 BROWSER_PATH = os.environ.get("CF_BROWSER_PATH") or None  # Brave; auto-detected when unset
 BROWSER_NO_SANDBOX = _env_bool("CF_BROWSER_NO_SANDBOX", False)
 # Opt-in extra memory knobs (see docs/CONFIGURATION.md): --disable-gpu drops the GPU process

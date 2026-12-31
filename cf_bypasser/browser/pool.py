@@ -3,6 +3,7 @@ import logging
 import os
 import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -23,6 +24,7 @@ from cf_bypasser.utils.constants import (
     BROWSER_NO_SANDBOX,
     BROWSER_PATH,
     HEADLESS,
+    HIDDEN_DESKTOP,
     LOCALE,
     accept_language,
 )
@@ -195,6 +197,130 @@ def _launch_hint(error: Optional[BaseException]) -> str:
     return ""
 
 
+_hidden_desktop_name: Optional[str] = None
+_hidden_desktop_handle: Any = None
+_hidden_desktop_lock = threading.Lock()
+
+
+class _SpawnedProcess:
+    """Minimal Popen stand-in for a process created via CreateProcessW."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+
+
+def _ensure_hidden_desktop() -> Optional[str]:
+    """Create (once per process) an invisible Windows desktop for headful browsers.
+
+    There is no Xvfb on Windows. A headful browser on its own desktop keeps the real display,
+    GPU and UA client hints Cloudflare expects, but its windows and taskbar buttons never
+    appear on the user's desktop (windows belong to the desktop of the thread that created them).
+    Returns None when unavailable, in which case the caller launches on the current desktop.
+    """
+    global _hidden_desktop_name, _hidden_desktop_handle
+    if os.name != "nt" or not HIDDEN_DESKTOP:
+        return None
+    if _hidden_desktop_name is not None:
+        return _hidden_desktop_name or None
+    with _hidden_desktop_lock:
+        if _hidden_desktop_name is not None:
+            return _hidden_desktop_name or None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.CreateDesktopW.restype = wintypes.HANDLE
+            user32.CreateDesktopW.argtypes = [
+                wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+                wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+            ]
+            name = f"cfb-desktop-{os.getpid()}"
+            handle = user32.CreateDesktopW(name, None, None, 0, 0x10000000, None)
+            if not handle:
+                raise OSError(f"CreateDesktopW failed (winerror={ctypes.GetLastError()})")
+            _hidden_desktop_handle = handle
+            _hidden_desktop_name = name
+            logging.info(f"Using hidden Windows desktop for headful browsers: {name}")
+        except Exception as e:
+            _hidden_desktop_name = ""  # don't retry; fall back to the visible desktop
+            logging.warning(f"Hidden desktop unavailable ({e}); browsers will open on the current desktop")
+    return _hidden_desktop_name or None
+
+
+def _create_process_on_desktop(arguments: List[str], desktop: str) -> _SpawnedProcess:
+    """Start a process on `desktop` via CreateProcessW (Python's STARTUPINFO has no lpDesktop)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+            ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+            ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD),
+            ("dwXCountChars", wintypes.DWORD), ("dwYCountChars", wintypes.DWORD),
+            ("dwFillAttribute", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+            ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+            ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+            ("hStdInput", wintypes.HANDLE), ("hStdOutput", wintypes.HANDLE),
+            ("hStdError", wintypes.HANDLE),
+        ]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+            ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD),
+        ]
+
+    cmd = subprocess.list2cmdline([str(a) for a in arguments])
+    buf = ctypes.create_unicode_buffer(cmd)
+    si = STARTUPINFOW()
+    si.cb = ctypes.sizeof(STARTUPINFOW)
+    si.lpDesktop = desktop
+    pi = PROCESS_INFORMATION()
+    kernel32 = ctypes.windll.kernel32
+    ok = kernel32.CreateProcessW(
+        None, buf, None, None, False, 0, None, None,
+        ctypes.byref(si), ctypes.byref(pi),
+    )
+    if not ok:
+        err = ctypes.GetLastError()
+        if err == 2:  # ERROR_FILE_NOT_FOUND: let DrissionPage try its fallback browser lookup
+            raise FileNotFoundError(f"browser executable not found: {arguments[0]}")
+        raise OSError(f"CreateProcessW on hidden desktop failed (winerror={err})")
+    kernel32.CloseHandle(pi.hThread)
+    kernel32.CloseHandle(pi.hProcess)
+    return _SpawnedProcess(int(pi.dwProcessId))
+
+
+def _launch_browser(co: ChromiumOptions, headless: bool) -> Chromium:
+    """Launch through DrissionPage; on Windows headful, force the process onto a hidden desktop."""
+    desktop = (
+        _ensure_hidden_desktop()
+        if (not headless and os.name == "nt" and HIDDEN_DESKTOP)
+        else None
+    )
+    if not desktop:
+        with _launch_lock:
+            return Chromium(co)
+
+    # DrissionPage starts the browser through `Popen` in this module; swap it just for the
+    # launch so the process (and its whole child tree) is created on the hidden desktop.
+    from DrissionPage._functions import browser as dp_browser
+
+    original_popen = dp_browser.Popen
+
+    def _popen_on_desktop(arguments, **kwargs):
+        return _create_process_on_desktop([str(a) for a in arguments], desktop)
+
+    dp_browser.Popen = _popen_on_desktop
+    try:
+        with _launch_lock:
+            return Chromium(co)
+    finally:
+        dp_browser.Popen = original_popen
+
+
 def _launch_once(headless: bool, browser_path: str, user_agent: Optional[str]) -> Chromium:
     # our own unique profile dir: every Brave process of this launch carries it in --user-data-dir,
     # so we can always find and kill exactly them (failed launch, unknown pid, hung browser)
@@ -208,8 +334,7 @@ def _launch_once(headless: bool, browser_path: str, user_agent: Optional[str]) -
     if BROWSER_NO_SANDBOX or (hasattr(os, "geteuid") and os.geteuid() == 0):
         co.set_argument("--no-sandbox")
     try:
-        with _launch_lock:
-            browser = Chromium(co)
+        browser = _launch_browser(co, headless)
     except BaseException:
         # DrissionPage leaves the spawned process running when it can't connect to it
         _kill_profile(profile)

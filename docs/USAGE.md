@@ -25,7 +25,7 @@ pip install -r server_requirements.txt
 python server.py --browsers 3
 ```
 
-`server.py` accepts `--host`, `--port`, `--workers`, `--log-level`, `--browsers` (reused browsers per worker, default 3), `--headless`, `--no-cache` (cookie caching is on by default) and `--auth-token`. The Docker image runs Brave headful under Xvfb (headless is blocked by Cloudflare); arguments pass through, e.g. `docker run -p 8000:8000 IMAGE --browsers 5`.
+`server.py` accepts `--host`, `--port`, `--workers`, `--log-level`, `--browsers` (reused browsers per worker, default 3), `--headless`, `--no-cache` (cookie caching is on by default) and `--auth-token`. The Docker image runs Brave headful under Xvfb (headless is blocked by Cloudflare); arguments pass through, e.g. `docker run -p 8000:8000 IMAGE --browsers 5`. On Windows headful browsers run on a hidden desktop by default so no window appears on the desktop (`CF_HIDDEN_DESKTOP=false` shows them for debugging).
 
 ### Build from source
 ```bash
