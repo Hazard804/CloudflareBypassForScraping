@@ -113,6 +113,8 @@ def test_content_raises_returns_false():
 def test_block_page_not_bypassed():
     tab = FakeTab(html=BLOCK_HTML, title="Access denied")
     assert challenge.is_bypassed(tab) is False
+    # the fork's detect_state classifies a block page explicitly as STATE_BLOCK and reports it as
+    # cf_detected=True (not a solvable interstitial, fails without polling)
     success, cf_detected, _ = challenge.solve(tab, "https://x.com")
     assert cf_detected is True
     assert success is False
@@ -159,6 +161,14 @@ def test_running_challenge_without_moment_title_not_bypassed():
 def test_solve_does_not_false_positive_on_running_challenge():
     success, cf_detected, _ = challenge.solve(FakeTab(html=CHL_HTML, title=""), "https://x.com")
     assert cf_detected is True and success is False
+
+
+def test_page_mentioning_cloudflare_is_not_a_challenge():
+    # #133: a normal page that just contains the word "cloudflare" (footer, CDN notice) must not be
+    # treated as an interstitial -- otherwise we wait for a cf_clearance that never comes and fail.
+    tab = FakeTab(html="<html><body>Protected by Cloudflare. welcome</body></html>", title="Home")
+    success, cf_detected, _ = challenge.solve(tab, "https://x.com")
+    assert success is True and cf_detected is False
 
 
 def test_solve_never_uses_eager_load_mode():

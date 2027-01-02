@@ -234,7 +234,10 @@ def solve(tab: Any, url: str, log: Callable[[str], None] = logging.info) -> Chal
             return ChallengeResult(False, False, status, STATE_ERROR)
 
         # The page classifies itself: the interstitial is the HTTP response, so this is decidable
-        # right away and does not need to poll.
+        # right away and does not need to poll. This already covers upstream #133's interstitial
+        # check: classification uses the interstitial's own markers, not the bare word
+        # "cloudflare", so a normal page that mentions Cloudflare (footer, CDN notice) is returned
+        # as-is instead of demanding a cf_clearance that never comes.
         state = detect_state(html_content, getattr(tab, "title", "") or "")
         if state == STATE_NONE:
             log("No Cloudflare challenge here -- returning the page as-is")
